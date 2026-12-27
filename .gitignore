@@ -5,3 +5,5 @@ node_modules/
 !.env.example
 .omp/
 *.log
+__pycache__/
+neon-sessions/
