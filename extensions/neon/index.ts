@@ -10,6 +10,7 @@ const bridge = join(homedir(), ".omp/agent/mcp/neon.py");
 const sessionsDir = join(homedir(), ".omp/agent/mcp/neon-sessions");
 const frameRenderer = join(homedir(), ".omp/agent/mcp/render_frames.jxa");
 const neonTag = /^\s*@[ \t]*neon(?=\s|$)(?:[ \t]+(high)(?=\s|$))?\s*/i;
+const escapeKey = /^(?:\x1b|\x1b\[27(?:;1(?:[:;]1)?)?u|\x1b\[27;1;27~)$/;
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 const MAX_HISTORY_TURNS = 8;
 const MAX_HISTORY_CHARS = 1200;
@@ -549,6 +550,19 @@ export default function neon(pi: ExtensionAPI) {
 				if (block.text.trim()) show(block.kind, block.text.trimEnd(), { level, tokens });
 				block = undefined;
 			};
+			const removeEscListener = ctx.hasUI
+				? ctx.ui.onTerminalInput(data => {
+					if (active !== request || !escapeKey.test(data)) return undefined;
+					queue.length = 0;
+					flush();
+					show("error", "Neon cancelled.");
+					request.abort();
+					return { consume: true };
+				})
+				: undefined;
+			if (removeEscListener) {
+				request.signal.addEventListener("abort", removeEscListener, { once: true });
+			}
 			const receive = (update: NeonEvent) => {
 				if (request.signal.aborted) return;
 				if (update.kind === "start") {
@@ -647,6 +661,7 @@ export default function neon(pi: ExtensionAPI) {
 					show("error", error instanceof Error ? error.message : String(error));
 				}
 			} finally {
+				removeEscListener?.();
 				if (!request.signal.aborted) clock.close();
 				await hub.close();
 				if (active === request) {
