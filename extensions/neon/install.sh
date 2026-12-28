@@ -7,8 +7,8 @@ for command in omp uv agy; do
   command -v "$command" >/dev/null || { printf 'Install %s first.\n' "$command" >&2; exit 1; }
 done
 
-sources=(neon_agents.py neon.py index.ts)
-targets=(mcp/neon_agents.py mcp/neon.py extensions/neon.ts)
+sources=(neon_agents.py neon.py render_frames.jxa index.ts)
+targets=(mcp/neon_agents.py mcp/neon.py mcp/render_frames.jxa extensions/neon.ts)
 for i in "${!targets[@]}"; do
   target="$agent/${targets[i]}"
   if [[ -e "$target" || -L "$target" ]] && [[ ! "$target" -ef "$source_dir/${sources[i]}" ]]; then

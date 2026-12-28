@@ -18,7 +18,7 @@ From the repository root, run:
 bash extensions/neon/install.sh
 ```
 
-The installer links `index.ts`, `neon.py`, and `neon_agents.py` into `~/.omp/agent/`. Keep the checkout in place and restart OMP.
+The installer links `index.ts`, `neon.py`, `neon_agents.py`, and `render_frames.jxa` into `~/.omp/agent/`. Keep the checkout in place and restart OMP.
 If any target file already exists and is not linked to this checkout, move it to a backup location before running the installer.
 
 ## Use
