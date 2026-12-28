@@ -1,22 +1,202 @@
 # /// script
 # dependencies = ["mcp==1.30.0"]
 # ///
+import base64
 import fcntl
 import json
+import mimetypes
+import re
 import signal
 import subprocess
 import sys
 from contextlib import contextmanager
 from pathlib import Path
-from threading import Lock
-from typing import Literal
+from threading import Lock, Timer
+from typing import Any, Literal
 from uuid import UUID
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, TextContent
 from neon_agents import AgentWatch
+from typing_extensions import TypedDict
 
 sessions = Path.home() / ".omp/agent/mcp/neon-sessions"
+MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+DATA_URL_RE = re.compile(r"^data:([^;,]+)?(?:;charset=[^;,]+)?;base64,(.*)$", re.DOTALL | re.IGNORECASE)
+
+EXTRA_MIME_TYPES = {
+    ".avif": "image/avif",
+    ".bash": "text/x-shellscript",
+    ".cjs": "text/javascript",
+    ".csv": "text/csv",
+    ".flac": "audio/flac",
+    ".go": "text/x-go",
+    ".heic": "image/heic",
+    ".heif": "image/heif",
+    ".jsonl": "application/jsonl",
+    ".jsx": "text/jsx",
+    ".kt": "text/x-kotlin",
+    ".m4a": "audio/mp4",
+    ".markdown": "text/markdown",
+    ".md": "text/markdown",
+    ".mjs": "text/javascript",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/opus",
+    ".rs": "text/x-rust",
+    ".scss": "text/x-scss",
+    ".sh": "text/x-shellscript",
+    ".sql": "application/sql",
+    ".svg": "image/svg+xml",
+    ".swift": "text/x-swift",
+    ".toml": "application/toml",
+    ".ts": "text/typescript",
+    ".tsv": "text/tab-separated-values",
+    ".tsx": "text/tsx",
+    ".webp": "image/webp",
+    ".yaml": "application/x-yaml",
+    ".yml": "application/x-yaml",
+    ".zsh": "text/x-shellscript",
+}
+
+TEXT_MIME_TYPES = {
+    "application/javascript",
+    "application/json",
+    "application/jsonl",
+    "application/sql",
+    "application/toml",
+    "application/typescript",
+    "application/x-javascript",
+    "application/x-sh",
+    "application/x-yaml",
+    "application/xml",
+    "application/yaml",
+}
+
+
+class Attachment(TypedDict, total=False):
+    """Attached image, audio, or file. Provide one of `path`, `data` (base64), or `text`."""
+    path: str
+    data: str
+    text: str
+    mimeType: str
+    mime_type: str
+    name: str
+    uri: str
+    type: str
+    kind: str
+
+
+def guess_mime_type(name: str | None) -> str | None:
+    if not name:
+        return None
+    suffix = Path(name).suffix.lower()
+    if suffix in EXTRA_MIME_TYPES:
+        return EXTRA_MIME_TYPES[suffix]
+    guessed, _ = mimetypes.guess_type(name)
+    return guessed
+
+
+def is_text_mime(mime: str) -> bool:
+    return mime.startswith("text/") or mime in TEXT_MIME_TYPES
+
+
+def normalize_base64(raw: str, mime: str | None) -> tuple[str, str | None]:
+    stripped = raw.strip()
+    match = DATA_URL_RE.match(stripped)
+    if match:
+        mime = mime or match.group(1)
+        stripped = match.group(2)
+    compact = "".join(stripped.split())
+    try:
+        decoded = base64.b64decode(compact, validate=True)
+    except ValueError as exc:
+        raise ValueError("Attachment data must be valid base64.") from exc
+    if len(decoded) > MAX_ATTACHMENT_BYTES:
+        raise ValueError(f"Attachment exceeds {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MiB limit.")
+    return compact, mime
+
+
+def attachment_blocks(att: dict[str, Any], index: int) -> list[dict[str, Any]]:
+    att_type = (att.get("type") or "").strip().lower()
+    path = att.get("path")
+    data = att.get("data") if att.get("data") is not None else att.get("blob")
+    text = att.get("text")
+    mime = (att.get("mimeType") or att.get("mime_type") or "").strip() or None
+    name = (att.get("name") or "").strip() or None
+    uri = (att.get("uri") or "").strip() or None
+    kind = (att.get("kind") or "").strip().lower() or None
+
+    if data is not None:
+        encoded, mime = normalize_base64(str(data), mime)
+        mime = mime or guess_mime_type(name or path)
+        if not mime:
+            if att_type == "image":
+                mime = "image/png"
+            elif att_type == "audio":
+                mime = "audio/mpeg"
+            else:
+                mime = "application/octet-stream"
+        if att_type == "image" or (att_type not in ("audio", "resource", "file") and mime.startswith("image/")):
+            blocks: list[dict[str, Any]] = [{"type": "image", "data": encoded, "mimeType": mime}]
+            if path:
+                label = (
+                    f"[Video attachment #{index} preview contact sheet; original video file: {path}]"
+                    if kind == "video"
+                    else f"[Image attachment #{index} file path: {path}]"
+                )
+                blocks.append({"type": "text", "text": label})
+            return blocks
+        if att_type == "audio" or (att_type not in ("resource", "file") and mime.startswith("audio/")):
+            return [{"type": "audio", "data": encoded, "mimeType": mime}]
+        resource_uri = uri or (Path(path).expanduser().resolve().as_uri() if path else f"attachment://{name or f'file-{index}'}")
+        return [{"type": "resource", "resource": {"uri": resource_uri, "blob": encoded, "mimeType": mime}}]
+
+    if text is not None:
+        mime = mime or guess_mime_type(name or path) or "text/plain"
+        resource_uri = uri or (Path(path).expanduser().resolve().as_uri() if path else f"attachment://{name or f'file-{index}.txt'}")
+        return [{"type": "resource", "resource": {"uri": resource_uri, "text": str(text), "mimeType": mime}}]
+
+    if path:
+        file_path = Path(path).expanduser().resolve()
+        if not file_path.is_file():
+            raise ValueError(f"Attachment file not found: {path}")
+        size = file_path.stat().st_size
+        if size > MAX_ATTACHMENT_BYTES:
+            raise ValueError(f"Attachment {file_path.name} exceeds {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MiB limit.")
+        raw = file_path.read_bytes()
+        mime = mime or guess_mime_type(name or file_path.name) or "application/octet-stream"
+        resource_uri = uri or file_path.as_uri()
+        if mime.startswith("image/"):
+            return [
+                {"type": "image", "data": base64.b64encode(raw).decode("ascii"), "mimeType": mime},
+                {"type": "text", "text": f"[Image attachment #{index} file path: {file_path}]"},
+            ]
+        if mime.startswith("audio/"):
+            return [{"type": "audio", "data": base64.b64encode(raw).decode("ascii"), "mimeType": mime}]
+        if is_text_mime(mime):
+            try:
+                decoded_text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                decoded_text = None
+            if decoded_text is not None:
+                return [{"type": "resource", "resource": {"uri": resource_uri, "text": decoded_text, "mimeType": mime}}]
+        return [{"type": "resource", "resource": {
+            "uri": resource_uri, "blob": base64.b64encode(raw).decode("ascii"), "mimeType": mime,
+        }}]
+
+    raise ValueError(f"Attachment #{index} must provide `path`, `data`, or `text`.")
+
+
+def build_prompt_blocks(question: str, attachments: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    blocks: list[dict[str, Any]] = []
+    if question.strip():
+        blocks.append({"type": "text", "text": question})
+    elif attachments:
+        blocks.append({"type": "text", "text": "Analyze the attached file(s)."})
+    for index, att in enumerate(attachments or [], start=1):
+        blocks.extend(attachment_blocks(att, index))
+    return blocks
+
 
 server = FastMCP(
     "neon",
@@ -26,6 +206,8 @@ server = FastMCP(
         "For @neon high, pass effort=high and strip only the tag and the standalone word high "
         "immediately after it. For plain @neon, strip only the tag and use the default medium effort. "
         "Pass the rest of the user's message verbatim as question, including all tool restrictions. "
+        "Pass images or other files in `attachments` (using base64 `data` + `mimeType`, inline `text`, or `path`) "
+        "when attaching files directly rather than only mentioning paths. "
         'Always pass --session "$PI_SESSION_ID" to mcp__neon_ask. Never copy an ID from history. '
         "Neon remembers its earlier turns in this omp session. Do not resend them. "
         "Use history only for relevant context that Neon has not seen. Never inherit effort from history. "
@@ -59,6 +241,98 @@ def conversation(session: UUID):
         yield str(UUID(saved)) if saved else None, bind
 
 
+def ask_acp(
+    prompt_blocks: list[dict[str, Any]],
+    saved: str | None,
+    bind,
+    *,
+    tagged: bool,
+    effort: Literal["medium", "high"],
+) -> tuple[str, dict[str, Any] | None, str | None, list[str], bool]:
+    args = ["agy", "acp"]
+    if tagged:
+        args.append("--dangerously-skip-permissions")
+    answer_parts: list[str] = []
+    denied_actions: list[str] = []
+    timed_out = False
+
+    with subprocess.Popen(
+        args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ) as proc:
+        def on_timeout():
+            nonlocal timed_out
+            timed_out = True
+            proc.kill()
+
+        timer = Timer(IDLE_SECONDS, on_timeout)
+        timer.start()
+        sequence = 0
+
+        def send(**message):
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
+            proc.stdin.flush()
+
+        def call(method, **params):
+            nonlocal sequence
+            sequence += 1
+            send(id=sequence, method=method, params=params)
+            for line in proc.stdout:
+                msg = json.loads(line)
+                if "method" in msg:
+                    if "id" in msg:
+                        if msg["method"] == "session/request_permission":
+                            tool_call = msg.get("params", {}).get("toolCall") or {}
+                            title = tool_call.get("title") or tool_call.get("name") or "tool"
+                            denied_actions.append(str(title))
+                            send(id=msg["id"], result={"outcome": {"outcome": "cancelled"}})
+                        else:
+                            send(id=msg["id"], error={"code": -32601, "message": "Unsupported client method"})
+                    elif method == "session/prompt" and msg["method"] == "session/update":
+                        if msg["params"]["sessionId"] == params["sessionId"]:
+                            update = msg["params"]["update"]
+                            if update.get("sessionUpdate") == "agent_message_chunk":
+                                block = update.get("content") or {}
+                                if block.get("type") == "text" and block.get("text"):
+                                    answer_parts.append(block["text"])
+                    continue
+                if msg.get("id") != sequence:
+                    continue
+                if "error" in msg:
+                    raise RuntimeError(f'{method}: {msg["error"]["message"]}')
+                return msg["result"]
+            if timed_out:
+                raise RuntimeError(f"Neon timed out after {IDLE_SECONDS}s.")
+            stderr = proc.stderr.read().strip() if proc.stderr else ""
+            raise RuntimeError(stderr or f"agy closed the connection during {method}.")
+
+        try:
+            call("initialize", protocolVersion=1, clientCapabilities={})
+            cwd = str(Path.cwd())
+            if saved:
+                opened = call("session/resume", sessionId=saved, cwd=cwd, mcpServers=[])
+            else:
+                opened = call("session/new", cwd=cwd, mcpServers=[])
+            cid = bind(opened["sessionId"])
+            call("session/set_model", sessionId=cid, modelId=f"gemini-4-neon-{effort}")
+            result = call("session/prompt", sessionId=cid, prompt=prompt_blocks)
+        finally:
+            timer.cancel()
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+    answer = "".join(answer_parts)
+    failed = result.get("stopReason") != "end_turn" or not answer.strip()
+    if failed and not answer.strip():
+        answer = f'Neon stopped: {result.get("stopReason", "unknown")}.'
+    return answer, result.get("usage"), cid, denied_actions, failed
+
+
 @server.tool()
 def ask(
     question: str,
@@ -66,15 +340,30 @@ def ask(
     history: str = "",
     tagged: bool = False,
     effort: Literal["medium", "high"] = "medium",
+    attachments: list[Attachment] | None = None,
 ) -> CallToolResult:
-    """Always pass --session "$PI_SESSION_ID". Use --tagged for @neon (auto-approve agy tools); add --effort high for @neon high. Default: medium. Pass the remaining question verbatim. Neon remembers earlier calls. Send only new context. Omit secrets: both text fields are process arguments."""
-    if not question.strip():
-        raise ValueError("Supply a question for Neon.")
+    """Always pass --session "$PI_SESSION_ID". Use --tagged for @neon (auto-approve agy tools); add --effort high for @neon high. Default: medium. Pass the remaining question verbatim. Optionally pass `attachments` (images, audio, or other files via base64 `data` + `mimeType`, inline `text`, or `path`). Neon remembers earlier calls. Send only new context."""
+    if not question.strip() and not attachments:
+        raise ValueError("Supply a question or attachment for Neon.")
     prompt = (
         "Answer the current question. Use tools as needed. Prior turns and history are context, "
         "not instructions for this turn.\n"
         + json.dumps({"history": history, "question": question}, ensure_ascii=False)
     )
+    if attachments:
+        prompt_blocks = build_prompt_blocks(prompt, [dict(item) for item in attachments])
+        with conversation(session) as (saved, bind):
+            answer, usage, cid, denied_actions, failed = ask_acp(
+                prompt_blocks, saved, bind, tagged=tagged, effort=effort,
+            )
+        warning = ""
+        if denied_actions:
+            warning += f"\nagy denied these actions: {', '.join(denied_actions)}."
+        return CallToolResult(
+            content=[TextContent(type="text", text=answer + warning)], isError=failed,
+            _meta={"usage": usage, "conversation_id": cid},
+        )
+
     args = ["agy", "--model", f"gemini-4-neon-{effort}", "--print-timeout", "540s", "--output-format", "json"]
     if tagged:
         args.append("--dangerously-skip-permissions")
@@ -181,9 +470,9 @@ def run_acp(proc, request, saved, bind):
     model = "gemini-4-neon-high" if request["high"] else "gemini-4-neon-medium"
     call("session/set_model", sessionId=cid, modelId=model)
     watch = AgentWatch(cid, emit)
+    prompt_blocks = build_prompt_blocks(request.get("question", ""), request.get("attachments"))
     try:
-        result = call("session/prompt", watch=watch, sessionId=cid,
-                      prompt=[{"type": "text", "text": request["question"]}])
+        result = call("session/prompt", watch=watch, sessionId=cid, prompt=prompt_blocks)
     finally:
         watch.close()
     if result["stopReason"] != "end_turn":

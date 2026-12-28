@@ -1,11 +1,123 @@
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { statSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { basename, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext, ExtensionAgentRunContext, ExtensionAgentStarted } from "@oh-my-pi/pi-coding-agent";
 import { jsx, signal } from "@oh-my-pi/pi-tui";
 
 const uv = Bun.which("uv") ?? join(homedir(), ".local/bin/uv");
 const bridge = join(homedir(), ".omp/agent/mcp/neon.py");
 const neonTag = /^\s*@[ \t]*neon(?=\s|$)(?:[ \t]+(high)(?=\s|$))?\s*/i;
+const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+
+type NeonAttachment =
+	| { type: "image"; data: string; mimeType: string; path?: string; kind?: "image" | "video" }
+	| { type: "file"; path: string; name?: string };
+
+function resolveLocalRoot(ctx: ExtensionContext, session: string): string {
+	const manager = ctx.sessionManager as { getArtifactsDir?: () => string | null | undefined };
+	const artifactsDir = typeof manager.getArtifactsDir === "function" ? manager.getArtifactsDir() : undefined;
+	return artifactsDir ? resolve(artifactsDir, "local") : join(tmpdir(), "omp-local", session);
+}
+
+function resolveLocalUrl(url: string, localRoot: string): string | undefined {
+	if (!url.startsWith("local://")) return undefined;
+	try {
+		const decoded = decodeURIComponent(url.slice("local://".length).replaceAll("\\", "/"));
+		if (!decoded || decoded.startsWith("/")) return undefined;
+		const full = resolve(localRoot, decoded);
+		const rel = relative(localRoot, full);
+		if (!rel || rel.startsWith("..") || rel.includes("/../")) return undefined;
+		return full;
+	} catch {
+		return undefined;
+	}
+}
+
+function extractImageSource(image: object): { path: string; kind: "image" | "video" } | undefined {
+	for (const sym of Object.getOwnPropertySymbols(image)) {
+		if (sym.description !== "image.attachmentSource") continue;
+		const value = (image as Record<symbol, unknown>)[sym] as { path?: unknown; kind?: unknown } | undefined;
+		if (value && typeof value.path === "string" && (value.kind === "image" || value.kind === "video")) {
+			return { path: value.path, kind: value.kind };
+		}
+	}
+	return undefined;
+}
+
+function existingFilePath(candidate: string): string | undefined {
+	try {
+		const stats = statSync(candidate);
+		if (stats.isFile() && stats.size <= MAX_ATTACHMENT_BYTES) return candidate;
+	} catch {
+		// Ignore missing or unreadable files.
+	}
+	return undefined;
+}
+
+function collectAttachments(
+	question: string,
+	images: readonly { type: string; data: string; mimeType: string }[] | undefined,
+	ctx: ExtensionContext,
+	session: string,
+): NeonAttachment[] {
+	const attachments: NeonAttachment[] = [];
+	const seenPaths = new Set<string>();
+	const localRoot = resolveLocalRoot(ctx, session);
+
+	for (const image of images ?? []) {
+		const source = extractImageSource(image);
+		const sourcePath = source?.path.startsWith("local://")
+			? resolveLocalUrl(source.path, localRoot)
+			: source?.path;
+		if (sourcePath) seenPaths.add(sourcePath);
+		attachments.push({
+			type: "image",
+			data: image.data,
+			mimeType: image.mimeType,
+			...(sourcePath ? { path: sourcePath } : {}),
+			...(source?.kind ? { kind: source.kind } : {}),
+		});
+	}
+
+	const addFile = (candidate: string | undefined) => {
+		if (!candidate) return;
+		const resolved = existingFilePath(candidate);
+		if (!resolved || seenPaths.has(resolved)) return;
+		seenPaths.add(resolved);
+		attachments.push({ type: "file", path: resolved, name: basename(resolved) });
+	};
+
+	for (const match of question.matchAll(/local:\/\/[^\s"'<>`]+/g)) {
+		const raw = match[0];
+		const cleaned = raw.replace(/[.,;:!?)\]]+$/, "");
+		for (const candidate of cleaned !== raw ? [raw, cleaned] : [raw]) {
+			const resolved = resolveLocalUrl(candidate, localRoot);
+			if (resolved && existingFilePath(resolved)) {
+				addFile(resolved);
+				break;
+			}
+		}
+	}
+
+	for (const match of question.matchAll(/file:\/\/[^\s"'<>`]+/g)) {
+		const raw = match[0];
+		const cleaned = raw.replace(/[.,;:!?)\]]+$/, "");
+		for (const candidate of cleaned !== raw ? [raw, cleaned] : [raw]) {
+			try {
+				const filePath = fileURLToPath(candidate);
+				if (existingFilePath(filePath)) {
+					addFile(filePath);
+					break;
+				}
+			} catch {
+				// Ignore malformed file:// URLs.
+			}
+		}
+	}
+
+	return attachments;
+}
 
 type AgentEvent =
 	| { kind: "agentStart"; id: string; role: string; task: string; agent: string }
@@ -150,26 +262,23 @@ function showPlan(ctx: ExtensionContext, steps: PlanStep[]) {
 function progress(ctx: ExtensionContext, level: string, abort: AbortSignal) {
 	const start = performance.now();
 	let phase = "Connecting", phaseId = phase, since = start;
-	let last = start, activity = "Request sent", timeout = 0, count = "";
-	const label = signal<{ t: string }[]>([]);
-	const detail = signal<{ t: string; s: string }[]>([]);
+	let last = start, timeout = 0, count = "";
+	const label = signal<{ t: string; s?: string }[]>([]);
 	const seconds = (ms: number) => Math.floor(ms / 1000);
 	function tick() {
 		const now = performance.now();
 		const idle = seconds(now - last);
-		const warning = idle >= 180;
-		label.set([{ t: `Neon ${level} · ${phase} ${duration(seconds(now - since))} · Total ${duration(seconds(now - start))}${count}` }]);
-		const countdown = timeout ? ` · Timeout in ${duration(Math.max(0, timeout - idle))}` : "";
-		detail.set(warning ? [
-			{ t: `No updates for ${duration(idle)}${countdown}`, s: "warning" },
-			{ t: ` · Last: ${activity}`, s: "muted" },
-		] : [{ t: `Last: ${activity} · ${duration(idle)} ago`, s: "muted" }]);
+		const spans: { t: string; s?: string }[] = [
+			{ t: `Neon ${level} · ${phase} ${duration(seconds(now - since))} · Total ${duration(seconds(now - start))}${count}` },
+		];
+		if (idle >= 180) {
+			const countdown = timeout ? ` · Timeout in ${duration(Math.max(0, timeout - idle))}` : "";
+			spans.push({ t: ` · No updates for ${duration(idle)}${countdown}`, s: "warning" });
+		}
+		label.set(spans);
 	}
 	tick();
-	ctx.ui.setWidget("neon.progress", () => jsx("col", { children: [
-		jsx("spinner", { style: "braille", label }, "clock"),
-		jsx("text", { spans: detail, wrap: "word" }, "activity"),
-	] }));
+	ctx.ui.setWidget("neon.progress", () => jsx("spinner", { style: "braille", label }, "clock"));
 	const timer = ctx.setInterval(tick, 1000);
 	function close() {
 		abort.removeEventListener("abort", close);
@@ -180,25 +289,24 @@ function progress(ctx: ExtensionContext, level: string, abort: AbortSignal) {
 	}
 	abort.addEventListener("abort", close, { once: true });
 
-	function report(next: string, message: string, id = next) {
+	function report(next: string, id = next) {
 		const now = performance.now();
-		const refresh = id !== phaseId || message !== activity || now - last >= 1000;
+		const refresh = id !== phaseId || now - last >= 1000;
 		if (id !== phaseId) since = now;
 		phase = next;
 		phaseId = id;
 		last = now;
-		activity = message;
 		if (refresh) tick();
 	}
 	return {
 		close,
 		start(seconds: number) {
 			timeout = seconds;
-			report("Waiting", "Bridge started");
+			report("Waiting");
 		},
 		plan(steps: PlanStep[]) {
 			count = showPlan(ctx, steps);
-			report("Planning", "Plan updated");
+			report("Planning");
 		},
 		report,
 	};
@@ -278,14 +386,15 @@ export default function neon(pi: ExtensionAPI) {
 		if (!tag) return;
 
 		const question = event.text.slice(tag[0].length);
+		const images = event.images?.length ? [...event.images] : undefined;
 		const high = Boolean(tag[1]);
 		const session = ctx.sessionManager.getSessionId();
-		if (active || !question || event.images?.length) {
-			ctx.ui.notify(active ? "Neon is busy. Wait for its reply." : event.images?.length
-				? "For Neon, include an image file path instead of an attachment."
-				: "Enter a question after @neon or @neon high.", "warning");
+		if (active || (!question.trim() && !images?.length)) {
+			ctx.ui.notify(active ? "Neon is busy. Wait for its reply."
+				: "Enter a question or attach a file after @neon or @neon high.", "warning");
 			return { handled: true };
 		}
+		const attachments = collectAttachments(question, images, ctx, session);
 
 		const request = new AbortController();
 		active = request;
@@ -331,16 +440,14 @@ export default function neon(pi: ExtensionAPI) {
 						tools.set(update.id, title);
 					}
 					const current = tools.keys().next().value;
-					const status = update.status?.replaceAll("_", " ") ?? "started";
-					clock.report(current ? "Running tool" : "Waiting", `${title} · ${status}`, current);
+					clock.report(current ? "Running tool" : "Waiting", current);
 					if (tools.size > 1 || (current && current !== update.id)) {
 						ctx.ui.setWidget("neon", () => Array.from(tools.values(), t => toolRow(t, "running")));
 					} else {
 						ctx.ui.setWidget("neon", undefined);
 					}
 				} else if (update.kind === "thought" || update.kind === "answer") {
-					if (update.kind === "thought") clock.report("Thinking", "Reasoning update");
-					else clock.report("Replying", "Response update");
+					clock.report(update.kind === "thought" ? "Thinking" : "Replying");
 					if (block?.kind !== update.kind || block.id !== update.id) {
 						flush();
 						block = { ...update };
@@ -350,15 +457,19 @@ export default function neon(pi: ExtensionAPI) {
 					const tail = block.text.slice(-800).split("\n").slice(-6).join("\n");
 					ctx.ui.setWidget("neon", () => reply(tail, update.kind === "thought", true));
 				} else {
-					if (update.kind === "agentStart") clock.report("Subagent", update.role, update.id);
-					if (update.kind === "agentStep") clock.report("Subagent", "Subagent step", update.id);
-					if (update.kind === "agentTool") clock.report("Subagent", `${update.name} · ${update.status}`, update.id);
-					if (update.kind === "agentEnd") clock.report("Waiting", `Subagent · ${update.status}`);
+					if (update.kind === "agentStart" || update.kind === "agentStep" || update.kind === "agentTool") {
+						clock.report("Subagent", update.id);
+					} else if (update.kind === "agentEnd") {
+						clock.report("Waiting");
+					}
 					return hub.update(update);
 				}
 			};
 			try {
-				show("user", event.text);
+				const userText = images?.length && !/\[(Image|Video) #\d+/.test(event.text)
+					? `${event.text.trimEnd()} [${images.length} attachment${images.length === 1 ? "" : "s"}]`.trim()
+					: event.text;
+				show("user", userText);
 				// Custom rows alone do not create a transcript in a fresh session.
 				const manager = ctx.sessionManager;
 				if ("ensureOnDisk" in manager && typeof manager.ensureOnDisk === "function") {
@@ -367,7 +478,7 @@ export default function neon(pi: ExtensionAPI) {
 				if (request.signal.aborted) return;
 				const child = Bun.spawn([uv, "run", "--no-config", "--no-env-file", "--no-project", "--script", bridge, "--direct"], {
 					cwd: ctx.cwd,
-					stdin: new TextEncoder().encode(JSON.stringify({ session, question, high })),
+					stdin: new TextEncoder().encode(JSON.stringify({ session, question, high, attachments })),
 					stdout: "pipe", stderr: "pipe", signal: request.signal,
 				});
 				const [exit, error] = await Promise.all([
