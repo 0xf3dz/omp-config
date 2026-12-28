@@ -110,11 +110,16 @@ def ask(
     )
 
 
+IDLE_SECONDS = 560
 output_lock = Lock()
 
 
 def emit(kind, **fields):
     with output_lock:
+        # Main and subagent progress share one deadline. UI ticks and ACP
+        # housekeeping never reach this stream.
+        if kind not in ("done", "agentWarning"):
+            signal.alarm(IDLE_SECONDS)
         print(json.dumps({"kind": kind, **fields}, ensure_ascii=False), flush=True)
 
 
@@ -123,12 +128,16 @@ def publish(update):
     kind = update["sessionUpdate"]
     if kind in ("agent_message_chunk", "agent_thought_chunk"):
         block = update["content"]
-        if block["type"] == "text":
+        if block["type"] == "text" and block["text"]:
             emit("thought" if kind == "agent_thought_chunk" else "answer",
                  id=update.get("messageId"), text=block["text"])
+    elif kind == "plan":
+        emit("plan", steps=[{"title": entry["content"], "status": entry["status"]}
+                            for entry in update["entries"]])
     elif kind in ("tool_call", "tool_call_update"):
-        emit("tool", id=update["toolCallId"], title=update.get("title") or update.get("name"),
-             status=update.get("status"))
+        title = update.get("title") or update.get("name")
+        if title or update.get("status") or update.get("content") or update.get("rawOutput"):
+            emit("tool", id=update["toolCallId"], title=title, status=update.get("status"))
 
 
 def run_acp(proc, request, saved, bind):
@@ -151,7 +160,7 @@ def run_acp(proc, request, saved, bind):
                 elif method == "session/prompt" and msg["method"] == "session/update":
                     if msg["params"]["sessionId"] == params["sessionId"]:
                         update = msg["params"]["update"]
-                        if update.get("name") == "invoke_subagent":
+                        if update.get("name") in ("invoke_subagent", "update_steps"):
                             watch.start()
                         publish(update)
                 continue
@@ -186,7 +195,9 @@ def direct():
     request = json.load(sys.stdin)
 
     def interrupt(signum, _frame):
-        raise RuntimeError("agy timed out." if signum == signal.SIGALRM else "Neon cancelled.")
+        if signum == signal.SIGALRM:
+            raise RuntimeError(f"Neon timed out after {IDLE_SECONDS}s without progress.")
+        raise RuntimeError("Neon cancelled.")
 
     signal.signal(signal.SIGALRM, interrupt)
     signal.signal(signal.SIGTERM, interrupt)
@@ -195,8 +206,8 @@ def direct():
             ["agy", "acp", "--dangerously-skip-permissions"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         ) as proc:
-            signal.alarm(560)
             try:
+                emit("start", timeout=IDLE_SECONDS)
                 run_acp(proc, request, saved, bind)
             finally:
                 signal.alarm(0)

@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext, ExtensionAgentRunContext, ExtensionAgentStarted } from "@oh-my-pi/pi-coding-agent";
-import { jsx } from "@oh-my-pi/pi-tui";
+import { jsx, signal } from "@oh-my-pi/pi-tui";
 
 const uv = Bun.which("uv") ?? join(homedir(), ".local/bin/uv");
 const bridge = join(homedir(), ".omp/agent/mcp/neon.py");
@@ -15,7 +15,11 @@ type AgentEvent =
 	| { kind: "agentEnd"; id: string; status: string }
 	| { kind: "agentWarning"; text: string };
 
+type PlanStep = { title: string; status: string };
+
 type NeonEvent =
+	| { kind: "start"; timeout: number }
+	| { kind: "plan"; steps: PlanStep[] }
 	| { kind: "thought"; id: string | null; text: string }
 	| { kind: "answer"; id: string | null; text: string }
 	| { kind: "tool"; id: string; title: string | null; status: string | null }
@@ -120,6 +124,86 @@ function toolRow(title: string, status: "running" | "done" | "error") {
 	return jsx("tool", { name: "neon", frame: "inline", status, title });
 }
 
+function duration(seconds: number) {
+	return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+}
+
+function showPlan(ctx: ExtensionContext, steps: PlanStep[]) {
+	const states: Record<string, string> = {
+		completed: "done", done: "done", in_progress: "active", skipped: "dropped", failed: "blocked",
+	};
+	const items = steps.map(({ title, status }, i) => ({
+		id: String(i), text: title, status: states[status] ?? "pending",
+	}));
+	if (items.every(item => item.status === "done" || item.status === "dropped")) {
+		ctx.ui.setWidget("neon.plan", undefined);
+		return "";
+	}
+	ctx.ui.setWidget("neon.plan", () => jsx("checklist", {
+		mode: items.length > 7 ? "hud" : "full", phases: [{ id: "neon", title: "Neon steps", items }],
+	}));
+	return ` · ${items.filter(item => item.status === "done").length}/${items.length} steps`;
+}
+
+// Keep the clock separate from the live reply. Only bridge events advance
+// the last-activity time; animation and redraws never count as progress.
+function progress(ctx: ExtensionContext, level: string, abort: AbortSignal) {
+	const start = performance.now();
+	let phase = "Connecting", phaseId = phase, since = start;
+	let last = start, activity = "Request sent", timeout = 0, count = "";
+	const label = signal<{ t: string }[]>([]);
+	const detail = signal<{ t: string; s: string }[]>([]);
+	const seconds = (ms: number) => Math.floor(ms / 1000);
+	function tick() {
+		const now = performance.now();
+		const idle = seconds(now - last);
+		const warning = idle >= 180;
+		label.set([{ t: `Neon ${level} · ${phase} ${duration(seconds(now - since))} · Total ${duration(seconds(now - start))}${count}` }]);
+		const countdown = timeout ? ` · Timeout in ${duration(Math.max(0, timeout - idle))}` : "";
+		detail.set(warning ? [
+			{ t: `No updates for ${duration(idle)}${countdown}`, s: "warning" },
+			{ t: ` · Last: ${activity}`, s: "muted" },
+		] : [{ t: `Last: ${activity} · ${duration(idle)} ago`, s: "muted" }]);
+	}
+	tick();
+	ctx.ui.setWidget("neon.progress", () => jsx("col", { children: [
+		jsx("spinner", { style: "braille", label }, "clock"),
+		jsx("text", { spans: detail, wrap: "word" }, "activity"),
+	] }));
+	const timer = ctx.setInterval(tick, 1000);
+	function close() {
+		abort.removeEventListener("abort", close);
+		ctx.clearTimer(timer);
+		ctx.ui.setWidget("neon.progress", undefined);
+		ctx.ui.setWidget("neon.plan", undefined);
+		ctx.ui.setWidget("neon", undefined);
+	}
+	abort.addEventListener("abort", close, { once: true });
+
+	function report(next: string, message: string, id = next) {
+		const now = performance.now();
+		const refresh = id !== phaseId || message !== activity || now - last >= 1000;
+		if (id !== phaseId) since = now;
+		phase = next;
+		phaseId = id;
+		last = now;
+		activity = message;
+		if (refresh) tick();
+	}
+	return {
+		close,
+		start(seconds: number) {
+			timeout = seconds;
+			report("Waiting", "Bridge started");
+		},
+		plan(steps: PlanStep[]) {
+			count = showPlan(ctx, steps);
+			report("Planning", "Plan updated");
+		},
+		report,
+	};
+}
+
 // An older bridge stored its wire events verbatim. Decode only complete event streams.
 function savedReply(text: string) {
 	if (!text.startsWith('{"kind":') || !text.includes("\n")) return text;
@@ -218,17 +302,22 @@ export default function neon(pi: ExtensionAPI) {
 			};
 			const hub = agentHub(ctx, request.signal);
 			const tools = new Map<string, string>();
+			const clock = progress(ctx, level, request.signal);
 			let block: { kind: "thought" | "answer"; id: string | null; text: string } | undefined;
 			let done = false;
 			const flush = (tokens = 0) => {
-				if (!block) return;
+				if (!block || active !== request) return;
 				ctx.ui.setWidget("neon", undefined);
 				if (block.text.trim()) show(block.kind, block.text.trimEnd(), { level, tokens });
 				block = undefined;
 			};
 			const receive = (update: NeonEvent) => {
 				if (request.signal.aborted) return;
-				if (update.kind === "done") {
+				if (update.kind === "start") {
+					clock.start(update.timeout);
+				} else if (update.kind === "plan") {
+					clock.plan(update.steps);
+				} else if (update.kind === "done") {
 					flush(update.tokens);
 					done = true;
 					ctx.ui.setWidget("neon", undefined);
@@ -241,9 +330,17 @@ export default function neon(pi: ExtensionAPI) {
 					} else {
 						tools.set(update.id, title);
 					}
-					if (tools.size) ctx.ui.setWidget("neon", () => Array.from(tools.values(), t => toolRow(t, "running")));
-					else ctx.ui.setWidget("neon", undefined);
+					const current = tools.keys().next().value;
+					const status = update.status?.replaceAll("_", " ") ?? "started";
+					clock.report(current ? "Running tool" : "Waiting", `${title} · ${status}`, current);
+					if (tools.size > 1 || (current && current !== update.id)) {
+						ctx.ui.setWidget("neon", () => Array.from(tools.values(), t => toolRow(t, "running")));
+					} else {
+						ctx.ui.setWidget("neon", undefined);
+					}
 				} else if (update.kind === "thought" || update.kind === "answer") {
+					if (update.kind === "thought") clock.report("Thinking", "Reasoning update");
+					else clock.report("Replying", "Response update");
 					if (block?.kind !== update.kind || block.id !== update.id) {
 						flush();
 						block = { ...update };
@@ -253,11 +350,14 @@ export default function neon(pi: ExtensionAPI) {
 					const tail = block.text.slice(-800).split("\n").slice(-6).join("\n");
 					ctx.ui.setWidget("neon", () => reply(tail, update.kind === "thought", true));
 				} else {
+					if (update.kind === "agentStart") clock.report("Subagent", update.role, update.id);
+					if (update.kind === "agentStep") clock.report("Subagent", "Subagent step", update.id);
+					if (update.kind === "agentTool") clock.report("Subagent", `${update.name} · ${update.status}`, update.id);
+					if (update.kind === "agentEnd") clock.report("Waiting", `Subagent · ${update.status}`);
 					return hub.update(update);
 				}
 			};
 			try {
-				ctx.ui.setStatus("neon", `Neon ${level}…`);
 				show("user", event.text);
 				// Custom rows alone do not create a transcript in a fresh session.
 				const manager = ctx.sessionManager;
@@ -275,16 +375,15 @@ export default function neon(pi: ExtensionAPI) {
 				]);
 				if (exit !== 0 || !done) throw new Error(error.trim() || `Neon stream ended early (exit ${exit}).`);
 			} catch (error) {
-				request.abort();
-				flush();
-				show("error", error instanceof Error ? error.message : String(error));
-			} finally {
-				await hub.close();
-				if (active === request) {
-					active = undefined;
-					ctx.ui.setWidget("neon", undefined);
-					ctx.ui.setStatus("neon", undefined);
+				if (!request.signal.aborted) {
+					flush();
+					request.abort();
+					show("error", error instanceof Error ? error.message : String(error));
 				}
+			} finally {
+				if (!request.signal.aborted) clock.close();
+				if (active === request) active = undefined;
+				await hub.close();
 			}
 		}, 0);
 		return { handled: true };

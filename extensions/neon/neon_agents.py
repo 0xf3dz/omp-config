@@ -1,4 +1,4 @@
-"""Read only new subagent activity linked to this agy turn."""
+"""Read new step lists and subagent activity linked to this agy turn."""
 import json
 import re
 from collections import deque
@@ -109,6 +109,17 @@ class AgentWatch:
                 name = call['name']
                 key = f"{row['step_index']}-{index}"
                 log.calls.append((key, call))
+                # agy also reports plans as update_steps rather than ACP plan events.
+                if not log.parent and name == 'update_steps':
+                    try:
+                        steps = json.loads(argument(call, 'steps'))
+                    except ValueError:
+                        continue
+                    if isinstance(steps, list):
+                        self.emit('plan', steps=[
+                            {'title': step['title'], 'status': step.get('status', 'pending')}
+                            for step in steps if isinstance(step, dict) and isinstance(step.get('title'), str)
+                        ])
                 if log.parent:
                     tools.append({'id': key, 'name': name, 'path': argument(call, 'Path')})
                     if name == 'send_message' and argument(call, 'Recipient') == log.parent.cid:

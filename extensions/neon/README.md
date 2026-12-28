@@ -27,6 +27,8 @@ If any target file already exists and is not linked to this checkout, move it to
 - The extension sends tagged prompts directly to `agy` without a request to the selected OMP model.
 - The Python bridge maps each OMP session to one `agy` conversation in `~/.omp/agent/mcp/neon-sessions/`.
 - Press `Ctrl+S` to open the Agent Hub and `Enter` to inspect a subagent.
+- The status line shows the current phase and total time. A checklist appears when Neon supplies a plan.
+- After three minutes without progress, OMP shows a warning and a countdown. Each progress event resets the 560-second timeout.
 
 ## Optional MCP server
 

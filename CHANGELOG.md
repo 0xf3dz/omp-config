@@ -11,6 +11,7 @@
 
 ### Changed
 
+- Show live progress for direct Neon prompts and reset the timeout after each progress event.
 - Rename the quota resume commands to `/auto-nudge` and inline the continuation text.
 - Organize the repository as personal OMP developer configuration.
 - Update Untitled in `extensions/untitled/` with routing recaps and session metrics.
