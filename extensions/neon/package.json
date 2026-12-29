@@ -1,0 +1,7 @@
+{
+  "name": "omp-neon",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "bun test" },
+  "dependencies": { "@oh-my-pi/snapcompact": "19.8.15" }
+}

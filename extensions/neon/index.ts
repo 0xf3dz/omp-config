@@ -1,138 +1,19 @@
-import { mkdirSync, mkdtempSync, readFileSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext, ExtensionAgentRunContext, ExtensionAgentStarted } from "@oh-my-pi/pi-coding-agent";
 import { jsx, signal } from "@oh-my-pi/pi-tui";
+import { ACP_LIMIT, collectHistory, handoff, imageBytes, messageText, nativeBudget, neonTag, savedReply, type History, type Image } from "./history";
 
 const uv = Bun.which("uv") ?? join(homedir(), ".local/bin/uv");
 const bridge = join(homedir(), ".omp/agent/mcp/neon.py");
-const sessionsDir = join(homedir(), ".omp/agent/mcp/neon-sessions");
-const frameRenderer = join(homedir(), ".omp/agent/mcp/render_frames.jxa");
-const neonTag = /^\s*@[ \t]*neon(?=\s|$)(?:[ \t]+(high)(?=\s|$))?\s*/i;
-const escapeKey = /^(?:\x1b|\x1b\[27(?:;1(?:[:;]1)?)?u|\x1b\[27;1;27~)$/;
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
-const MAX_HISTORY_TURNS = 8;
-const MAX_HISTORY_CHARS = 1200;
-const FRAME_WIDTH = 900;
+const escapeKey = /^(?:\x1b|\x1b\[27(?:;1(?:[:;]1)?)?u|\x1b\[27;1;27~)$/;
 
 type NeonAttachment =
-	| { type: "image"; data: string; mimeType: string; path?: string; kind?: "image" | "video" }
-	| { type: "image"; path: string; mimeType: string; kind: "history" }
+	| (Image & { path?: string; kind?: "image" | "video" | "history" })
 	| { type: "file"; path: string; name?: string };
-
-type HistoryTurn = { role: "user" | "assistant"; timestamp: string; text: string };
-
-function hasSessionLink(session: string): boolean {
-	try {
-		return readFileSync(join(sessionsDir, session), "utf8").trim().length > 0;
-	} catch {
-		return false;
-	}
-}
-
-function formatHistoryTimestamp(value: unknown): string {
-	if (typeof value !== "string" && typeof value !== "number") return "";
-	const date = new Date(value);
-	if (Number.isNaN(date.getTime())) return "";
-	return `${date.toISOString().replace("T", " ").slice(0, 19)}Z`;
-}
-
-function extractMessageText(content: unknown): string {
-	if (typeof content === "string") return content.trim();
-	if (!Array.isArray(content)) return "";
-	const parts: string[] = [];
-	for (const block of content) {
-		if (
-			block &&
-			typeof block === "object" &&
-			(block as { type?: unknown }).type === "text" &&
-			typeof (block as { text?: unknown }).text === "string"
-		) {
-			const text = (block as { text: string }).text.trim();
-			if (text) parts.push(text);
-		}
-	}
-	return parts.join("\n").trim();
-}
-
-function collectHistoryTurns(ctx: ExtensionContext): HistoryTurn[] {
-	const turns: HistoryTurn[] = [];
-	for (const rawEntry of ctx.sessionManager.getEntries()) {
-		const entry = rawEntry as Record<string, unknown>;
-		if (entry.type !== "message" || entry.excludeFromContext === true) continue;
-		const message = entry.message as Record<string, unknown> | undefined;
-		if (!message || message.excludeFromContext === true) continue;
-		if (message.role !== "user" && message.role !== "assistant") continue;
-		const rawText = extractMessageText(message.content);
-		if (!rawText) continue;
-		const text = rawText.length > MAX_HISTORY_CHARS
-			? `${rawText.slice(0, MAX_HISTORY_CHARS - 1)}…`
-			: rawText;
-		turns.push({
-			role: message.role,
-			timestamp: formatHistoryTimestamp(entry.timestamp ?? message.timestamp),
-			text,
-		});
-	}
-	return turns;
-}
-
-async function renderHistoryFrames(
-	ctx: ExtensionContext,
-	session: string,
-	turns: readonly HistoryTurn[],
-	abortSignal: AbortSignal,
-): Promise<NeonAttachment[]> {
-	if (!turns.length) return [];
-	const manager = ctx.sessionManager as { getArtifactsDir?: () => string | null | undefined };
-	const artifactsDir = typeof manager.getArtifactsDir === "function" ? manager.getArtifactsDir() : undefined;
-	const parentDir = artifactsDir ? resolve(artifactsDir, "neon-history") : join(tmpdir(), "omp-neon-history");
-	mkdirSync(parentDir, { recursive: true });
-	const frameDir = mkdtempSync(join(parentDir, `${session.slice(0, 8)}-`));
-
-	const cards: { role: "user" | "assistant" | "summary"; header: string; body: string }[] = [];
-	const kept = turns.length > MAX_HISTORY_TURNS ? turns.slice(-MAX_HISTORY_TURNS) : turns;
-	if (turns.length > MAX_HISTORY_TURNS) {
-		const dropped = turns.length - MAX_HISTORY_TURNS;
-		cards.push({
-			role: "summary",
-			header: "Prior Session History",
-			body: `${dropped} earlier turn${dropped === 1 ? "" : "s"} omitted. Showing the last ${MAX_HISTORY_TURNS} turns.`,
-		});
-	}
-	for (const turn of kept) {
-		const label = turn.role === "user" ? "User" : "Assistant";
-		cards.push({
-			role: turn.role,
-			header: turn.timestamp ? `${label} · ${turn.timestamp}` : label,
-			body: turn.text,
-		});
-	}
-
-	const frames = cards.map((card, index) => ({
-		...card,
-		path: join(frameDir, `frame-${String(index + 1).padStart(2, "0")}.png`),
-	}));
-
-	const child = Bun.spawn(["osascript", "-l", "JavaScript", frameRenderer], {
-		stdin: new TextEncoder().encode(JSON.stringify({ width: FRAME_WIDTH, frames })),
-		stdout: "pipe",
-		stderr: "pipe",
-		signal: abortSignal,
-	});
-	const [exit, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
-	if (exit !== 0) {
-		throw new Error(`Failed to render history frames (exit ${exit}): ${stderr.trim() || "unknown error"}`);
-	}
-
-	return frames.map(frame => ({
-		type: "image" as const,
-		path: frame.path,
-		mimeType: "image/png",
-		kind: "history" as const,
-	}));
-}
 
 function resolveLocalRoot(ctx: ExtensionContext, session: string): string {
 	const manager = ctx.sessionManager as { getArtifactsDir?: () => string | null | undefined };
@@ -255,7 +136,8 @@ type NeonEvent =
 	| { kind: "thought"; id: string | null; text: string }
 	| { kind: "answer"; id: string | null; text: string }
 	| { kind: "tool"; id: string; title: string | null; status: string | null }
-	| { kind: "done"; tokens: number; usage?: Record<string, unknown> }
+	| { kind: "result"; text: string }
+	| { kind: "done"; tokens: number; checkpoint: string; usage?: Record<string, unknown> }
 	| { kind: "resumeFailed" }
 	| AgentEvent;
 
@@ -450,29 +332,11 @@ function progress(ctx: ExtensionContext, level: string, abort: AbortSignal, init
 	};
 }
 
-// An older bridge stored its wire events verbatim. Decode only complete event streams.
-function savedReply(text: string) {
-	if (!text.startsWith('{"kind":') || !text.includes("\n")) return text;
-	let answer = "";
-	const lines = text.trimEnd().split("\n");
-	try {
-		for (const [i, line] of lines.entries()) {
-			const event = JSON.parse(line);
-			if (event?.kind === "answer" && typeof event.text === "string") answer += event.text;
-			else if (event?.kind === "done" && i === lines.length - 1 && answer) return answer;
-			else return text;
-		}
-	} catch (error) {
-		if (!(error instanceof SyntaxError)) throw error;
-	}
-	return text;
-}
-
 function registerTranscript(pi: ExtensionAPI) {
 	const prompt = (text: string) => jsx("card", {
 		role: "omp.user", tone: "user", children: jsx("md", { text }),
 	});
-	pi.registerMessageRenderer("neon.user", m => prompt(String(m.content)));
+	pi.registerMessageRenderer("neon.user", m => prompt(messageText(m.content)));
 	pi.registerMessageRenderer<TurnDetails>("neon.answer", m => {
 		const stats = m.details?.tokens ? ` · ${m.details.tokens.toLocaleString()} reasoning tokens` : "";
 		return reply(String(m.content), false, false, `Neon ${m.details?.level}${stats}`);
@@ -510,7 +374,25 @@ export default function neon(pi: ExtensionAPI) {
 	registerTranscript(pi);
 	let active: AbortController | undefined;
 	let activeClock: ReturnType<typeof progress> | undefined;
-	const queue: QueuedTurn[] = [];
+	const queue: (QueuedTurn | { session: string; native: string; images: Image[] })[] = [];
+
+	function dispatchNext(ctx: ExtensionContext) {
+		if (active || !ctx.isIdle()) return;
+		const next = queue.shift();
+		if (!next || ctx.sessionManager.getSessionId() !== next.session) return;
+		if ("native" in next) {
+			void pi.sendUserMessage([{ type: "text", text: next.native }, ...next.images]).catch(error => {
+				ctx.ui.notify(`OMP prompt failed: ${error.message}`, "error");
+				dispatchNext(ctx);
+			});
+		} else {
+			startTurn(next, ctx);
+		}
+	}
+
+	pi.on("agent_end", (_event, ctx) => {
+		if (ctx.agent.kind === "main" && queue.length) ctx.setTimeout(() => dispatchNext(ctx), 0);
+	});
 
 	function stop() {
 		queue.length = 0;
@@ -521,6 +403,21 @@ export default function neon(pi: ExtensionAPI) {
 	pi.on("session_shutdown", stop);
 	pi.on("session_switch", stop);
 	pi.on("session_branch", stop);
+	pi.on("session_tree", stop);
+
+	// OMP persists this hidden companion with the accepted prompt. Rejected preparations
+	// have no side effects on the branch cursor, and provider retries reuse the same images.
+	pi.on("before_agent_start", async (event, ctx) => {
+		if (ctx.agent.kind !== "main" || event.reason !== "prompt") return;
+		const history = collectHistory(ctx.sessionManager.getBranch(), "omp");
+		if (!history.text) return;
+		const root = join(resolveLocalRoot(ctx, ctx.sessionManager.getSessionId()), "neon-history");
+		const { note, images } = await handoff(history, root, nativeBudget(ctx, event.images ?? []));
+		return { message: {
+			customType: "neon.context", display: false, attribution: "agent",
+			content: [{ type: "text", text: note }, ...images],
+		} };
+	});
 
 	function startTurn(turn: QueuedTurn, ctx: ExtensionContext) {
 		const { session, question, high, attachments, userText } = turn;
@@ -530,11 +427,14 @@ export default function neon(pi: ExtensionAPI) {
 		ctx.setTimeout(async () => {
 			if (request.signal.aborted) return;
 			const level = high ? "High" : "Medium";
-			const show = (kind: "user" | "answer" | "thought" | "tool" | "error", content: string, details?: TurnDetails) => {
+			const show = (kind: "user" | "answer" | "thought" | "tool" | "error" | "result", text: string, details?: TurnDetails) => {
 				if (active !== request || ctx.sessionManager.getSessionId() !== session) return;
+				const images = kind === "user" ? attachments.flatMap(a => a.type === "image"
+					? [{ type: a.type, data: a.data, mimeType: a.mimeType }] : []) : [];
 				pi.sendMessage({
-					customType: `neon.${kind}`, content, details, attribution: kind === "user" ? "user" : "agent",
-					display: true, excludeFromContext: true,
+					customType: `neon.${kind}`, details, attribution: kind === "user" ? "user" : "agent",
+					content: images.length ? [{ type: "text", text }, ...images] : text,
+					display: kind !== "result", excludeFromContext: true,
 				});
 			};
 			const hub = agentHub(ctx, request.signal);
@@ -542,7 +442,7 @@ export default function neon(pi: ExtensionAPI) {
 			const clock = progress(ctx, level, request.signal, queue.length);
 			activeClock = clock;
 			let block: { kind: "thought" | "answer"; id: string | null; text: string } | undefined;
-			let done = false;
+			let checkpoint: string | undefined;
 			let resumeFailed = false;
 			const flush = (tokens = 0) => {
 				if (!block || active !== request) return;
@@ -573,8 +473,10 @@ export default function neon(pi: ExtensionAPI) {
 					clock.plan(update.steps);
 				} else if (update.kind === "done") {
 					flush(update.tokens);
-					done = true;
+					checkpoint = update.checkpoint;
 					ctx.ui.setWidget("neon", undefined);
+				} else if (update.kind === "result") {
+					show("result", update.text);
 				} else if (update.kind === "tool") {
 					flush();
 					const title = update.title || tools.get(update.id) || "Tool";
@@ -610,17 +512,23 @@ export default function neon(pi: ExtensionAPI) {
 					return hub.update(update);
 				}
 			};
-			const runBridge = async (bridgeAttachments: NeonAttachment[], hasHistory: boolean) => {
-				done = false;
+			const runBridge = async (history: History) => {
 				resumeFailed = false;
+				const bytes = attachments.reduce((n, a) => n + (a.type === "image" ? imageBytes(a) : statSync(a.path).size), 0);
+				if (bytes > ACP_LIMIT) throw new Error("Attachments exceed the 30 MiB ACP prompt limit.");
+				const { note, images } = await handoff(history, join(resolveLocalRoot(ctx, session), "neon-history"), {
+					model: { api: "google-generative-ai", id: high ? "gemini-4-neon-high" : "gemini-4-neon-medium" },
+					count: 80 - attachments.length, bytes: ACP_LIMIT - bytes, tokens: 128_000,
+				});
+				if (request.signal.aborted) return;
 				const child = Bun.spawn([uv, "run", "--no-config", "--no-env-file", "--no-project", "--script", bridge, "--direct"], {
 					cwd: ctx.cwd,
 					stdin: new TextEncoder().encode(JSON.stringify({
 						session,
 						question,
 						high,
-						attachments: bridgeAttachments,
-						hasHistory,
+						attachments: [...images.map(image => ({ ...image, kind: "history" })), ...attachments],
+						historyNote: note, checkpoint: history.checkpoint,
 					})),
 					stdout: "pipe", stderr: "pipe", signal: request.signal,
 				});
@@ -628,32 +536,20 @@ export default function neon(pi: ExtensionAPI) {
 					child.exited, new Response(child.stderr).text(), readEvents(child.stdout, receive),
 				]);
 				if (resumeFailed) return "resumeFailed" as const;
-				if (exit !== 0 || !done) throw new Error(error.trim() || `Neon stream ended early (exit ${exit}).`);
+				if (exit !== 0 || !checkpoint) throw new Error(error.trim() || `Neon stream ended early (exit ${exit}).`);
 				return "ok" as const;
 			};
 			try {
-				const priorTurns = collectHistoryTurns(ctx);
-				const hasHistory = priorTurns.length > 0;
-				const linked = hasSessionLink(session);
-				show("user", userText);
-				// Custom rows alone do not create a transcript in a fresh session.
 				const manager = ctx.sessionManager;
-				if ("ensureOnDisk" in manager && typeof manager.ensureOnDisk === "function") {
-					await manager.ensureOnDisk();
-				}
+				await manager.ensureOnDisk();
 				if (request.signal.aborted) return;
-				if (!linked && hasHistory) {
-					const historyFrames = await renderHistoryFrames(ctx, session, priorTurns, request.signal);
-					if (request.signal.aborted) return;
-					await runBridge([...historyFrames, ...attachments], false);
-				} else {
-					const outcome = await runBridge(attachments, hasHistory);
-					if (outcome === "resumeFailed" && !request.signal.aborted) {
-						const historyFrames = await renderHistoryFrames(ctx, session, priorTurns, request.signal);
-						if (request.signal.aborted) return;
-						await runBridge([...historyFrames, ...attachments], false);
-					}
+				const branch = manager.getBranch();
+				show("user", userText);
+				const outcome = await runBridge(collectHistory(branch, "neon"));
+				if (outcome === "resumeFailed" && !request.signal.aborted) {
+					await runBridge(collectHistory(branch, "neon", true));
 				}
+				if (checkpoint && active === request && !request.signal.aborted) pi.appendEntry("neon.sync", checkpoint);
 			} catch (error) {
 				if (!request.signal.aborted) {
 					flush();
@@ -667,10 +563,7 @@ export default function neon(pi: ExtensionAPI) {
 				if (active === request) {
 					active = undefined;
 					activeClock = undefined;
-					const next = queue.shift();
-					if (next && ctx.sessionManager.getSessionId() === next.session) {
-						startTurn(next, ctx);
-					}
+					dispatchNext(ctx);
 				}
 			}
 		}, 0);
@@ -679,7 +572,12 @@ export default function neon(pi: ExtensionAPI) {
 	pi.on("input", (event, ctx) => {
 		if (ctx.agent.kind !== "main") return;
 		const tag = neonTag.exec(event.text);
-		if (!tag) return;
+		if (!tag) {
+			if (!active || event.text.startsWith("/")) return;
+			queue.push({ session: ctx.sessionManager.getSessionId(), native: event.text, images: event.images ?? [] });
+			activeClock?.setQueued(queue.length);
+			return { handled: true };
+		}
 
 		const question = event.text.slice(tag[0].length);
 		const images = event.images?.length ? [...event.images] : undefined;
@@ -695,7 +593,7 @@ export default function neon(pi: ExtensionAPI) {
 			: event.text;
 		const turn: QueuedTurn = { session, question, high, attachments, userText };
 
-		if (active) {
+		if (active || !ctx.isIdle()) {
 			queue.push(turn);
 			activeClock?.setQueued(queue.length);
 			ctx.ui.notify(`Queued for Neon (${queue.length} pending).`, "info");

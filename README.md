@@ -7,42 +7,39 @@ Personal extensions and developer configuration for [Oh My Pi](https://github.co
 ```text
 extensions/
   auto-nudge/     Auto-nudge: session-only continuation after quota failures
-  neon/           Direct Gemini Neon sessions through agy and the OMP Agent Hub
+  neon/           Shared OMP and Gemini Neon conversations, plus optional delegation
   untitled/       Untitled routing recaps, metrics, and installer
 skills/
   asd-ste100-writing/  User-facing prose rules in ASD-STE100 Simplified Technical English
 ```
 
-## Neon installation
+## Gemini Neon
 
-Use only trusted projects. The `@neon` tag lets `agy` use tools without approval.
+Use Neon directly in the current OMP session or ask the selected model to delegate a task.
 
-Install `uv` and sign in to `agy` with access to Gemini Neon.
-From the repository root, run `bash extensions/neon/install.sh`. Restart OMP.
+| Your prompt | Who answers | How Neon receives context |
+| --- | --- | --- |
+| `@neon review the proposed fix` | Neon, through `agy acp` | The extension sends unseen conversation history as SnapCompact images. |
+| `Ask Neon to review the proposed fix` | The OMP model, with Neon's tool result | The OMP model selects the context to send through the optional Model Context Protocol (MCP) tool. |
 
-- Use `@neon` for medium effort or `@neon high` for high effort.
-- Press `Ctrl+S` to open the Agent Hub. Press `Enter` to inspect a subagent.
+Use direct prompts only in trusted projects. They let `agy` use tools without approval. Both providers can receive tool results and attached images.
 
-The extension sends tagged prompts directly to `agy` without a request to the selected OMP model.
-The Python bridge links each OMP session to one `agy` conversation in `~/.omp/agent/mcp/neon-sessions/`.
-The Agent Hub shows subagent activity from local `agy` logs. Use Neon to direct the subagents.
+### Install Neon
 
-The installer links the source files from this checkout. Keep the checkout in place.
-It leaves your MCP configuration unchanged. Direct tags do not require an MCP server.
+1. Install [Bun](https://bun.sh/) and [uv](https://docs.astral.sh/uv/).
+2. Sign in to the Antigravity CLI (`agy`) with access to Gemini Neon.
+3. From the repository root, run `bash extensions/neon/install.sh`.
+4. Restart OMP. Keep the checkout in place because the installer links to it.
 
-### Optional MCP tool
+### Switch models in one conversation
 
-To let the selected OMP model call Neon, add this entry to `mcpServers` in `~/.omp/agent/mcp.json`.
-Replace `/home/user` with your home directory. Restart OMP.
+1. Ask the OMP model to propose a fix.
+2. Send `@neon high review the fix for edge cases`.
+3. Send `Apply the corrections` without a tag. The OMP model receives Neon's review on this turn.
 
-```json
-{
-  "neon": {
-    "command": "uv",
-    "args": ["run", "--no-config", "--no-env-file", "--no-project", "--script", "/home/user/.omp/agent/mcp/neon.py"]
-  }
-}
-```
+Use `@neon` for medium effort or `@neon high` for high effort. Press `Ctrl+S` to open the Agent Hub. Press `Enter` to inspect a subagent.
+
+Direct prompts work without MCP. The installer leaves your MCP configuration unchanged. See [shared history and limits](extensions/neon/README.md#shared-conversation) and [optional MCP setup](extensions/neon/README.md#optional-mcp-server).
 
 ## Untitled installation
 

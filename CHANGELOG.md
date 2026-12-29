@@ -11,6 +11,8 @@
 
 ### Changed
 
+- Share new messages and images between direct Neon prompts and the selected OMP model on the active branch.
+
 - Show live progress for direct Neon prompts and reset the timeout after each progress event.
 - Rename the quota resume commands to `/auto-nudge` and inline the continuation text.
 - Organize the repository as personal OMP developer configuration.
