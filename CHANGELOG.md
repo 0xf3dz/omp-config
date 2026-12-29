@@ -4,6 +4,7 @@
 
 ### Added
 
+- Copy a linked Neon conversation into a separate Antigravity session when you run `/fork` in OMP.
 - Add direct `@neon` prompts, persistent `agy` conversations, and subagent activity in the Agent Hub.
 - Add the ASD-STE100 prose rules as a reusable skill.
 - Add the session-only auto-nudge extension with explicit on, off, and status commands.

@@ -45,6 +45,12 @@ The first direct prompt after the upgrade starts a new Antigravity conversation 
 
 If the history exceeds a request limit, the extension sends the newest pages that fit. It gives the model a local path to the complete transfer and original images. A model without image support receives the path only. Use the original text for exact code or punctuation.
 
+### Fork a conversation
+
+Wait for Neon to finish. Run `/fork` to continue in a separate OMP session. If the branch has a matching Neon checkpoint, the extension calls `agy acp` with `session/fork` directly. Antigravity copies the conversation and assigns a new ID. The first direct prompt in the fork sends only the OMP turns since that checkpoint. Later prompts in either session do not change the other conversation.
+
+If the checkpoint is stale or Antigravity cannot fork, the next direct prompt restores the active branch from SnapCompact images. A session with only MCP calls has no direct checkpoint.
+
 ## Optional MCP server
 
 Direct `@neon` prompts bypass the Model Context Protocol (MCP) server. Configure this server if you want the OMP model to call Neon as a tool.

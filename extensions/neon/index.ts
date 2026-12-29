@@ -1,13 +1,14 @@
-import { statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext, ExtensionAgentRunContext, ExtensionAgentStarted } from "@oh-my-pi/pi-coding-agent";
 import { jsx, signal } from "@oh-my-pi/pi-tui";
-import { ACP_LIMIT, collectHistory, handoff, imageBytes, messageText, nativeBudget, neonTag, savedReply, type History, type Image } from "./history";
+import { ACP_LIMIT, collectHistory, forkRequest, handoff, imageBytes, messageText, nativeBudget, neonTag, savedReply, type History, type Image } from "./history";
 
 const uv = Bun.which("uv") ?? join(homedir(), ".local/bin/uv");
-const bridge = join(homedir(), ".omp/agent/mcp/neon.py");
+const mcpDir = join(homedir(), ".omp/agent/mcp");
+const bridge = [uv, "run", "--no-config", "--no-env-file", "--no-project", "--script", join(mcpDir, "neon.py")];
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 const escapeKey = /^(?:\x1b|\x1b\[27(?:;1(?:[:;]1)?)?u|\x1b\[27;1;27~)$/;
 
@@ -370,6 +371,24 @@ function registerTranscript(pi: ExtensionAPI) {
 	pi.on("session_switch", restore);
 }
 
+// Tern opens the child in another OMP process. Snapshot it at session startup,
+// not at the first prompt, since the original pane can continue independently.
+async function forkNeon(_event: unknown, ctx: ExtensionContext) {
+	if (ctx.agent.kind !== "main") return;
+	const manager = ctx.sessionManager;
+	const header = manager.getHeader();
+	if (header?.forkTrigger !== "fork" || existsSync(join(mcpDir, "neon-sessions", header.id))) return;
+	const request = forkRequest(header, manager.getBranch());
+	if (!request) return;
+	const child = Bun.spawn([...bridge, "--fork"], {
+		cwd: ctx.cwd, stdin: new TextEncoder().encode(JSON.stringify(request)), stdout: "ignore", stderr: "pipe",
+	});
+	const [exit, error] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+	if (exit !== 0) {
+		ctx.ui.notify(`Neon could not fork: ${error.trim()}. The next direct prompt will restore the branch history.`, "warning");
+	}
+}
+
 export default function neon(pi: ExtensionAPI) {
 	registerTranscript(pi);
 	let active: AbortController | undefined;
@@ -404,6 +423,9 @@ export default function neon(pi: ExtensionAPI) {
 	pi.on("session_switch", stop);
 	pi.on("session_branch", stop);
 	pi.on("session_tree", stop);
+	pi.on("session_start", forkNeon);
+	pi.on("session_switch", forkNeon);
+	pi.on("session_branch", forkNeon);
 
 	// OMP persists this hidden companion with the accepted prompt. Rejected preparations
 	// have no side effects on the branch cursor, and provider retries reuse the same images.
@@ -521,7 +543,7 @@ export default function neon(pi: ExtensionAPI) {
 					count: 80 - attachments.length, bytes: ACP_LIMIT - bytes, tokens: 128_000,
 				});
 				if (request.signal.aborted) return;
-				const child = Bun.spawn([uv, "run", "--no-config", "--no-env-file", "--no-project", "--script", bridge, "--direct"], {
+				const child = Bun.spawn([...bridge, "--direct"], {
 					cwd: ctx.cwd,
 					stdin: new TextEncoder().encode(JSON.stringify({
 						session,

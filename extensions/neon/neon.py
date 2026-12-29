@@ -478,7 +478,7 @@ def publish(update):
                     emit("result", text=block["text"])
 
 
-def run_acp(proc, request, saved, bind, cursor):
+def connect_acp(proc):
     # ACP uses newline-delimited JSON-RPC. Only one client request is outstanding.
     sequence = 0
 
@@ -509,13 +509,39 @@ def run_acp(proc, request, saved, bind, cursor):
             return msg["result"]
         raise RuntimeError(f"agy closed the connection during {method}.")
 
-    call("initialize", protocolVersion=1, clientCapabilities={})
+    info = call("initialize", protocolVersion=1, clientCapabilities={})
+    return call, info["agentCapabilities"].get("sessionCapabilities", {})
+
+
+def matches_checkpoint(cursor, cid, checkpoint):
+    return cid and cursor.exists() and cursor.read_text() == f"{cid}:{checkpoint}"
+
+
+def fork_acp(proc, parent, checkpoint, bind, cursor):
+    call, capabilities = connect_acp(proc)
+    if "fork" not in capabilities:
+        raise RuntimeError("agy does not support session/fork")
+    # Hold the source lock until agy finishes the copy. A stale checkpoint
+    # would import turns from beyond the fork point into the new pane.
+    with conversation(parent) as (source, _bind, _clear):
+        if not matches_checkpoint(sessions / f"{parent}.sync", source, checkpoint):
+            raise RuntimeError("the parent conversation no longer matches this branch")
+        opened = call("session/fork", sessionId=source, cwd=str(Path.cwd()), mcpServers=[])
+        cid = str(UUID(opened["sessionId"]))
+        if cid == source:
+            raise RuntimeError("agy returned the parent conversation ID")
+    bind(cid)
+    cursor.write_text(f"{cid}:{checkpoint}")
+
+
+def run_acp(proc, request, saved, bind, cursor):
+    call, _capabilities = connect_acp(proc)
     cwd = str(Path.cwd())
     checkpoint = request.get("checkpoint")
     if checkpoint:
         # A session ID alone cannot distinguish a rewind from a resume. Only the
         # current branch tip may advance the mutable ACP conversation.
-        if not saved or not cursor.exists() or cursor.read_text() != f"{saved}:{checkpoint}":
+        if not matches_checkpoint(cursor, saved, checkpoint):
             emit("resumeFailed")
             return
         try:
@@ -551,25 +577,34 @@ def run_acp(proc, request, saved, bind, cursor):
     emit("done", tokens=usage.get("thoughtTokens", 0), usage=usage, checkpoint=checkpoint)
 
 
-def direct():
+def direct(*, fork=False):
     request = json.load(sys.stdin)
 
     def interrupt(signum, _frame):
         if signum == signal.SIGALRM:
+            if fork:
+                raise RuntimeError("ACP fork timed out")
             raise RuntimeError(f"Neon timed out after {IDLE_SECONDS}s without progress.")
         raise RuntimeError("Neon cancelled.")
 
     signal.signal(signal.SIGALRM, interrupt)
     signal.signal(signal.SIGTERM, interrupt)
     session = UUID(request["session"])
+    cursor = sessions / f"{session}.sync"
     with conversation(session) as (saved, bind, _clear):
+        if fork and saved:
+            return
         with subprocess.Popen(
-            ["agy", "acp", "--dangerously-skip-permissions"],
+            ["agy", "acp"] if fork else ["agy", "acp", "--dangerously-skip-permissions"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         ) as proc:
             try:
-                emit("start", timeout=IDLE_SECONDS)
-                run_acp(proc, request, saved, bind, sessions / f"{session}.sync")
+                if fork:
+                    signal.alarm(10)
+                    fork_acp(proc, UUID(request["parent"]), request["checkpoint"], bind, cursor)
+                else:
+                    emit("start", timeout=IDLE_SECONDS)
+                    run_acp(proc, request, saved, bind, cursor)
             finally:
                 signal.alarm(0)
                 proc.stdin.close()
@@ -580,9 +615,9 @@ def direct():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--direct"]:
+    if sys.argv[1:] in (["--direct"], ["--fork"]):
         try:
-            direct()
+            direct(fork=sys.argv[1] == "--fork")
         except (ValueError, RuntimeError, OSError) as exc:
             print(exc, file=sys.stderr)
             sys.exit(1)

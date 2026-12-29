@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent";
-import { collectHistory, handoff, imageBytes, type Image } from "./history";
+import { collectHistory, forkRequest, handoff, imageBytes, type Image } from "./history";
 
 const user = (content: unknown) => ({ type: "message", message: { role: "user", content } } as SessionEntry);
 const custom = (customType: string, content: unknown) => ({ type: "custom_message", customType, content, excludeFromContext: true } as SessionEntry);
@@ -30,6 +30,25 @@ test("switches send unseen messages only; a lost ACP session rebuilds the active
 	expect(collectHistory(fork, "neon").text).toBe("User: port?\n\nOMP (astra): use 443\n\nUser: choose 8080");
 	const compact = { type: "compaction", firstKeptEntryId: "kept" } as SessionEntry;
 	expect(collectHistory([...branch, { ...user("next"), id: "kept" }, compact], "omp").text).toBe(omp.text);
+});
+
+test("forks inherit the last Neon checkpoint and send only subsequent OMP turns", () => {
+	const id = crypto.randomUUID();
+	const parent = crypto.randomUUID();
+	const branch = [...conversation, user("change the port to 443"), native];
+	for (const parentSession of [parent, `/sessions/2026-12-29_${parent}.jsonl`]) {
+		const fork = forkRequest({ id, parentSession, forkTrigger: "fork" }, branch);
+		expect(fork).toEqual({ session: id, parent, checkpoint: "first" });
+		expect(collectHistory(branch, "neon").text).toBe("User: change the port to 443\n\nOMP (astra): use 443");
+	}
+});
+
+test("rewinds and incomplete Neon turns cannot inherit a later conversation", () => {
+	const header = { id: crypto.randomUUID(), parentSession: crypto.randomUUID(), forkTrigger: "fork" } as const;
+	expect(forkRequest(header, conversation.slice(0, 2))).toBeUndefined();
+	expect(forkRequest(header, [...conversation, custom("neon.user", "@neon next")])).toBeUndefined();
+	expect(forkRequest({ ...header, forkTrigger: "rewind" }, conversation)).toBeUndefined();
+	expect(forkRequest({ ...header, parentSession: header.id }, conversation)).toBeUndefined();
 });
 
 test("preserves long history, code, tool text and original images, but not injected frames", async () => {

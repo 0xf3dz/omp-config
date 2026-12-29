@@ -1,6 +1,6 @@
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { ExtensionContext, SessionEntry } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionContext, SessionEntry, SessionHeader } from "@oh-my-pi/pi-coding-agent";
 import {
 	frameDataBytesBudget, frames, MAX_FRAMES_DEFAULT, plannedFrameTokens, providerImageBudget,
 	renderMany, resolveShapeForText, type ShapeTarget,
@@ -35,16 +35,36 @@ export function messageText(content: unknown): string {
 	return content.filter(b => b.type === "text").map(b => b.text).join("\n");
 }
 
+function latestSync(branch: readonly SessionEntry[]) {
+	const index = branch.findLastIndex(e => e.type === "custom" && e.customType === "neon.sync");
+	const marker = branch[index];
+	if (marker?.type === "custom" && typeof marker.data === "string") return { index, checkpoint: marker.data };
+}
+
+export function forkRequest(header: Pick<SessionHeader, "id" | "parentSession" | "forkTrigger">, branch: readonly SessionEntry[]) {
+	if (header.forkTrigger !== "fork" || !header.parentSession) return;
+	// A whole-session fork names its parent by UUID; a fork at an entry can name the journal.
+	const parent = /(?:^|[_/])([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})(?:\.jsonl(?:\.gz)?)?$/i.exec(header.parentSession)?.[1];
+	if (!parent || parent === header.id) return;
+	const sync = latestSync(branch);
+	if (!sync) return;
+	// A cut inside a Neon turn does not represent the last completed ACP checkpoint.
+	for (let i = sync.index + 1; i < branch.length; i++) {
+		const entry = branch[i];
+		if (entry.type === "custom_message" && entry.customType === "neon.user") return;
+	}
+	return { session: header.id, parent, checkpoint: sync.checkpoint };
+}
+
 // The active OMP branch is the journal. Never copy an injected history image back into it.
 export function collectHistory(branch: readonly SessionEntry[], reader: "omp" | "neon", rebuild = false): History {
 	let start = 0;
 	let checkpoint: string | undefined;
 	if (reader === "neon" && !rebuild) {
-		const index = branch.findLastIndex(e => e.type === "custom" && e.customType === "neon.sync");
-		const marker = branch[index];
-		if (marker?.type === "custom" && typeof marker.data === "string") {
-			checkpoint = marker.data;
-			start = index + 1;
+		const sync = latestSync(branch);
+		if (sync) {
+			checkpoint = sync.checkpoint;
+			start = sync.index + 1;
 		}
 	} else if (reader === "omp") {
 		// A compacted-away companion no longer supplies its images to the native model.
