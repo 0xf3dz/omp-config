@@ -2,7 +2,10 @@ import { existsSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ExtensionAPI, ExtensionContext, ExtensionAgentRunContext, ExtensionAgentStarted } from "@oh-my-pi/pi-coding-agent";
+import {
+	copyToClipboard, type ExtensionAPI, type ExtensionAgentRunContext, type ExtensionAgentStarted,
+	type ExtensionCommandContext, type ExtensionContext, type MessageRenderer,
+} from "@oh-my-pi/pi-coding-agent";
 import { jsx, signal } from "@oh-my-pi/pi-tui";
 import { ACP_LIMIT, collectHistory, forkRequest, handoff, imageBytes, messageText, nativeBudget, neonTag, savedReply, type History, type Image } from "./history";
 
@@ -225,7 +228,17 @@ function agentHub(ctx: ExtensionContext, signal: AbortSignal) {
 
 type TurnDetails = { level: string; tokens?: number; failed?: boolean };
 
-function reply(text: string, thought: boolean, stream = false, title?: string) {
+const copyPrompt = { id: "copy-message", label: "Copy message", icon: "copy" };
+const editPrompt = { id: "edit-turn", label: "Edit & resend", icon: "edit" };
+const copyAnswer = { id: "copy-answer", label: "Copy answer", icon: "copy" };
+
+function control(action: typeof copyPrompt, role: string) {
+	return jsx("icon", {
+		name: action.icon, role, title: action.label, aria: action.label, actions: { click: action.id },
+	}, action.icon);
+}
+
+function reply(text: string, thought: boolean, stream = false, title?: string, copy?: () => void) {
 	const body = jsx("md", { text, stream }, "body");
 	const children = thought ? jsx("section", {
 		role: stream ? "omp.thinking.live" : "omp.thinking",
@@ -233,7 +246,14 @@ function reply(text: string, thought: boolean, stream = false, title?: string) {
 		collapsed: false,
 		children: [jsx("text", { spans: [{ t: "Thinking", s: "muted" }] }, "head"), body],
 	}) : body;
-	return jsx("col", { role: "omp.assistant", title, children });
+	if (!copy) return jsx("col", { role: "omp.assistant", title, children });
+	return jsx("col", {
+		role: "omp.assistant", title, actions: { hold: [copyAnswer] },
+		onAction: (act: string) => { if (act === copyAnswer.id) copy(); },
+		children: [body, jsx("row", {
+			role: "omp.turn.usage", gap: "xs", align: "center", children: control(copyAnswer, "omp.turn.copy"),
+		}, "turn-usage")],
+	});
 }
 
 function toolRow(title: string, status: "running" | "done" | "error") {
@@ -333,15 +353,46 @@ function progress(ctx: ExtensionContext, level: string, abort: AbortSignal, init
 	};
 }
 
-function registerTranscript(pi: ExtensionAPI) {
-	const prompt = (text: string) => jsx("card", {
-		role: "omp.user", tone: "user", children: jsx("md", { text }),
-	});
-	pi.registerMessageRenderer("neon.user", m => prompt(messageText(m.content)));
-	pi.registerMessageRenderer<TurnDetails>("neon.answer", m => {
+type Prompt = Parameters<MessageRenderer>[0];
+
+function registerTranscript(pi: ExtensionAPI, edit: (prompt: Prompt, ctx: ExtensionContext) => void) {
+	let current: ExtensionContext | undefined;
+	function copy(text: string) {
+		const ui = current?.ui;
+		void copyToClipboard(text).then(
+			() => ui?.notify("Copied to clipboard", "info"),
+			error => ui?.notify(`Copy failed: ${error.message}`, "error"),
+		);
+	}
+	function prompt(message: Prompt) {
+		const text = messageText(message.content);
+		const at = new Date(message.timestamp);
+		return jsx("card", {
+			role: "omp.user", tone: "user", actions: { hold: [copyPrompt, editPrompt] },
+			onAction: (act: string) => {
+				if (act === copyPrompt.id) copy(text);
+				else if (act === editPrompt.id && current) edit(message, current);
+			},
+			children: [
+				jsx("row", { role: "omp.user.tools", gap: "xs", align: "center", children: [
+					control(copyPrompt, "omp.user.tool"), control(editPrompt, "omp.user.tool"),
+					jsx("text", { text: "·" }, "dot"),
+					jsx("text", { role: "omp.user.time", title: at.toLocaleString(), spans: [
+						{ t: at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }), s: "dim mono" },
+					] }, "time"),
+				] }, "tools"),
+				jsx("md", { text }, "body"),
+			],
+		});
+	}
+	const answer: MessageRenderer<TurnDetails> = m => {
+		const text = m.customType === "neon.answer" ? String(m.content) : savedReply(String(m.content));
 		const stats = m.details?.tokens ? ` · ${m.details.tokens.toLocaleString()} reasoning tokens` : "";
-		return reply(String(m.content), false, false, `Neon ${m.details?.level}${stats}`);
-	});
+		const title = m.customType === "neon.answer" ? `Neon ${m.details?.level}${stats}` : m.customType;
+		return reply(text, false, false, title, () => copy(text));
+	};
+	pi.registerMessageRenderer("neon.user", prompt);
+	pi.registerMessageRenderer("neon.answer", answer);
 	pi.registerMessageRenderer("neon.thought", m => reply(String(m.content), true));
 	pi.registerMessageRenderer<TurnDetails>("neon.tool", m =>
 		toolRow(String(m.content), m.details?.failed ? "error" : "done"));
@@ -350,7 +401,7 @@ function registerTranscript(pi: ExtensionAPI) {
 
 	// Earlier versions used the visible heading (including a variable token count) as the type.
 	pi.registerMessageRenderer("You", m => {
-		if (typeof m.content === "string" && neonTag.test(m.content)) return prompt(m.content);
+		if (neonTag.test(messageText(m.content))) return prompt(m);
 	});
 	pi.registerMessageRenderer("Neon error", m => errorRow(String(m.content)));
 	pi.registerMessageRenderer("Neon · Thinking", m => reply(String(m.content), true));
@@ -359,12 +410,13 @@ function registerTranscript(pi: ExtensionAPI) {
 	const oldTypes = new Set<string>();
 	function restore(_event: unknown, ctx: ExtensionContext) {
 		if (ctx.agent.kind !== "main") return;
+		current = ctx;
 		for (const entry of ctx.sessionManager.getEntries()) {
 			if (entry.type !== "custom_message" || oldTypes.has(entry.customType)) continue;
 			if (!/^Neon (Medium|High|· Thinking)( · .+ reasoning tokens)?$/.test(entry.customType)) continue;
 			oldTypes.add(entry.customType);
-			pi.registerMessageRenderer(entry.customType, m =>
-				reply(savedReply(String(m.content)), m.customType.startsWith("Neon · Thinking"), false, m.customType));
+			pi.registerMessageRenderer<TurnDetails>(entry.customType, entry.customType.startsWith("Neon · Thinking")
+				? m => reply(savedReply(String(m.content)), true, false, m.customType) : answer);
 		}
 	}
 	pi.on("session_start", restore);
@@ -390,7 +442,6 @@ async function forkNeon(_event: unknown, ctx: ExtensionContext) {
 }
 
 export default function neon(pi: ExtensionAPI) {
-	registerTranscript(pi);
 	let active: AbortController | undefined;
 	let activeClock: ReturnType<typeof progress> | undefined;
 	const queue: (QueuedTurn | { session: string; native: string; images: Image[] })[] = [];
@@ -413,12 +464,101 @@ export default function neon(pi: ExtensionAPI) {
 		if (ctx.agent.kind === "main" && queue.length) ctx.setTimeout(() => dispatchNext(ctx), 0);
 	});
 
+	let commands: ExtensionCommandContext | undefined;
+	type EditTarget = { id: string; parentId: string | null };
+	let draft: { target?: EditTarget; images: Image[]; removeListener: () => void } | undefined;
+	let pending: { turn: QueuedTurn; target?: EditTarget } | undefined;
+
+	function clearDraft() {
+		draft?.removeListener();
+		draft = undefined;
+	}
+
 	function stop() {
+		clearDraft();
+		pending = undefined;
 		queue.length = 0;
 		active?.abort();
 		active = undefined;
 		activeClock = undefined;
 	}
+	// Only OMP command contexts can move the conversation. A custom prompt is
+	// not a native turn target, so navigate to the entry immediately before it.
+	async function rewind(ctx: ExtensionCommandContext, target: EditTarget) {
+		stop();
+		if (!ctx.isIdle()) {
+			ctx.abort();
+			await ctx.waitForIdle();
+		}
+		const result = target.parentId
+			? await ctx.navigateTree(target.parentId, { summarize: false })
+			: await ctx.newSession({ parentSession: ctx.sessionManager.getSessionFile() });
+		return !result.cancelled;
+	}
+
+	async function edit(message: Prompt, ctx: ExtensionContext) {
+		const text = messageText(message.content);
+		const entry = ctx.sessionManager.getBranch().find(e => e.type === "custom_message"
+			&& e.customType === message.customType && Date.parse(e.timestamp) === message.timestamp
+			&& messageText(e.content) === text);
+		if (!entry) return ctx.ui.notify("That message is no longer on this branch.", "warning");
+		const images = typeof message.content === "string" ? [] : message.content.filter(b => b.type === "image");
+		const immediate = commands;
+		if (immediate && !await rewind(immediate, entry)) return;
+		clearDraft();
+		let editable = text;
+		if (images.length && !/\[(Image|Video) #\d+/.test(text)) {
+			const labels = images.map((_, i) => `[Image #${i + 1}]`).join(" ");
+			editable = `${text.replace(/ \[\d+ attachments?\]$/, "")} ${labels}`;
+		}
+		ctx.ui.setEditorText(editable);
+		// A resumed session has no command context until its first local command.
+		// Keep the edit cancellable until Enter supplies that context.
+		if (!immediate || images.length) {
+			const removeListener = ctx.ui.onTerminalInput(data => {
+				if (escapeKey.test(data)) {
+					clearDraft();
+					ctx.ui.setEditorText("");
+					return { consume: true };
+				}
+				return undefined;
+			});
+			draft = { target: immediate ? undefined : entry, images, removeListener };
+			if (!immediate) ctx.ui.notify("Enter to rewind and resend. Esc cancels the edit.", "info");
+		}
+	}
+
+	registerTranscript(pi, (message, ctx) => {
+		void edit(message, ctx).catch(error => ctx.ui.notify(`Neon edit failed: ${error.message}`, "error"));
+	});
+
+	pi.registerCommand("neon", {
+		description: "Send a direct prompt with @neon or @neon high",
+		async handler(_args, ctx) {
+			commands = ctx;
+			const submission = pending;
+			pending = undefined;
+			if (!submission || submission.turn.session !== ctx.sessionManager.getSessionId()) {
+				ctx.ui.notify("Start the prompt with @neon or @neon high.", "info");
+				return;
+			}
+			const { turn, target } = submission;
+			if (target) {
+				if (!ctx.sessionManager.getBranch().some(e => e.id === target.id)) {
+					ctx.ui.notify("That message is no longer on this branch.", "warning");
+					ctx.ui.setEditorText(turn.userText);
+					return;
+				}
+				if (!await rewind(ctx, target)) {
+					ctx.ui.setEditorText(turn.userText);
+					return;
+				}
+				turn.session = ctx.sessionManager.getSessionId();
+			}
+			startTurn(turn, ctx);
+		},
+	});
+
 	pi.on("session_shutdown", stop);
 	pi.on("session_switch", stop);
 	pi.on("session_branch", stop);
@@ -566,6 +706,7 @@ export default function neon(pi: ExtensionAPI) {
 				await manager.ensureOnDisk();
 				if (request.signal.aborted) return;
 				const branch = manager.getBranch();
+				if (!branch.length) pi.appendEntry("neon.start");
 				show("user", userText);
 				const outcome = await runBridge(collectHistory(branch, "neon"));
 				if (outcome === "resumeFailed" && !request.signal.aborted) {
@@ -594,6 +735,8 @@ export default function neon(pi: ExtensionAPI) {
 	pi.on("input", (event, ctx) => {
 		if (ctx.agent.kind !== "main") return;
 		const tag = neonTag.exec(event.text);
+		const edited = draft;
+		clearDraft();
 		if (!tag) {
 			if (!active || event.text.startsWith("/")) return;
 			queue.push({ session: ctx.sessionManager.getSessionId(), native: event.text, images: event.images ?? [] });
@@ -601,8 +744,21 @@ export default function neon(pi: ExtensionAPI) {
 			return { handled: true };
 		}
 
-		const question = event.text.slice(tag[0].length);
-		const images = event.images?.length ? [...event.images] : undefined;
+		let userText = event.text;
+		let images = event.images;
+		if (edited?.images.length) {
+			// The extension editor accepts text only. Keep image slots in the draft
+			// and attach only those that remain, in their new order.
+			const retained: Image[] = [];
+			userText = userText.replace(/\[(Image|Video) #(\d+)(?:,[^\]]*)?\]/g, (label, kind, number) => {
+				const image = edited.images[Number(number) - 1];
+				if (!image) return label;
+				retained.push(image);
+				return `[${kind} #${retained.length}]`;
+			});
+			images = images ? retained.concat(images) : retained;
+		}
+		const question = userText.slice(tag[0].length);
 		const high = Boolean(tag[1]);
 		const session = ctx.sessionManager.getSessionId();
 		if (!question.trim() && !images?.length) {
@@ -610,12 +766,19 @@ export default function neon(pi: ExtensionAPI) {
 			return { handled: true };
 		}
 		const attachments = collectAttachments(question, images, ctx, session);
-		const userText = images?.length && !/\[(Image|Video) #\d+/.test(event.text)
-			? `${event.text.trimEnd()} [${images.length} attachment${images.length === 1 ? "" : "s"}]`.trim()
-			: event.text;
+		if (images?.length && !/\[(Image|Video) #\d+/.test(userText)) {
+			userText = `${userText.trimEnd()} [${images.length} attachment${images.length === 1 ? "" : "s"}]`.trim();
+		}
 		const turn: QueuedTurn = { session, question, high, attachments, userText };
 
-		if (active || !ctx.isIdle()) {
+		// Route the first interactive prompt through a local command to obtain
+		// OMP's navigation controls. Keep the prompt and its files out of slash arguments.
+		if (event.source === "interactive" && !pending && (edited?.target || (!commands && !active && ctx.isIdle()))) {
+			pending = { turn, target: edited?.target };
+			return { text: "/neon", images: [] };
+		}
+
+		if (pending || active || !ctx.isIdle()) {
 			queue.push(turn);
 			activeClock?.setQueued(queue.length);
 			ctx.ui.notify(`Queued for Neon (${queue.length} pending).`, "info");

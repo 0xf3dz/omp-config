@@ -26,6 +26,8 @@ The installer uses Bun to install SnapCompact and links the extension and Python
 
 - Start a prompt with `@neon` for medium effort or `@neon high` for high effort.
 - The extension sends tagged prompts directly to `agy` without a request to the selected OMP model.
+- In Tern, move the pointer over a prompt to select **Copy message** or **Edit & resend**. Use **Copy answer** below a reply.
+- **Edit & resend** puts the prompt in the editor. If OMP asks you to confirm the rewind, press Enter to resend or Esc to cancel.
 - The Python bridge maps each OMP session to one `agy` conversation in `~/.omp/agent/mcp/neon-sessions/`.
 - Press `Ctrl+S` to open the Agent Hub and `Enter` to inspect a subagent.
 - The status line shows the current phase and total time. A checklist appears when Neon supplies a plan.
